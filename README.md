@@ -32,7 +32,11 @@ endpoints bulk IN `0x81` / OUT `0x01`). Protocolo documentado por XenRE
 "EN"` fragmentados em blocos de até 56 bytes com cabeçalho de 5 bytes.
 Comandos: `V`=versão, `S`=modo envio, `R`=modo recepção, `C`=cancela,
 `O`=pede captura, `D`=dados IR. Sequência de recepção (como o
-ZaZaRemote): handshake `V → S → R → C`, aprender `R → C → O`.
+ZaZaRemote): handshake `L → V → S → R → C`; antes de cada aprendizado
+a preparação completa é refeita (`C → L → S → R → C → O`) e, após
+captura, tempo esgotado ou cancelamento, a pecinha volta ao idle
+(`C → L`, o reset documentado). Se ela não responder, o app reconecta
+uma vez automaticamente antes de pedir para replugar.
 Tempos IR: bit alto = pulso, 7 bits baixos = ticks de 16 µs.
 
 Capturas com o quadro repetido (tecla segurada) são limpas para um
