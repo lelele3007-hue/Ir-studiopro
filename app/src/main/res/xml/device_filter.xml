@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sem vendor-id/product-id: aceita qualquer dispositivo USB,
+     pois ainda nao sabemos o VID/PID da pecinha receptora. -->
+<resources>
+    <usb-device />
+</resources>
