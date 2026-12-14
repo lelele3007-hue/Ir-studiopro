@@ -133,7 +133,7 @@ public class MainActivity extends Activity {
         }
 
         showIrEmitterInfo();
-        log("IR Studio Pro - versao de teste 1.2 (protocolo Tiqiaa Tview: handshake + aprender tecla)");
+        log("IR Studio Pro - versao de teste 1.3 (protocolo Tiqiaa Tview: handshake + aprender tecla)");
         try {
             scanDevices(false);
         } catch (Exception e) {
@@ -159,6 +159,15 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#101418"));
         root.setPadding(pad, pad, pad, pad);
+        // Android 15+ (targetSdk 35+) forca edge-to-edge: soma os insets das
+        // barras do sistema ao padding para a UI nao ficar sob elas.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(pad + insets.getSystemWindowInsetLeft(),
+                    pad + insets.getSystemWindowInsetTop(),
+                    pad + insets.getSystemWindowInsetRight(),
+                    pad + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText("IR Studio Pro");
