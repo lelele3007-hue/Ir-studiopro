@@ -30,6 +30,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -53,7 +54,7 @@ import java.util.Locale;
 import java.util.UUID;
 
 /**
- * IR Studio Pro 2.0 - controle remoto personalizavel.
+ * IR Studio Pro 2.1 - controle remoto personalizavel.
  *
  * - Botoes livres (arrastar no modo edicao), emoji/nome/tamanho/cor por tecla.
  * - Aprende codigos com o dongle USB-C Tiqiaa Tview (VID 0x10C4/PID 0x8468),
@@ -186,12 +187,25 @@ public class MainActivity extends Activity {
     private volatile boolean reading = false;
     private UsbEndpoint epIn;
     private UsbEndpoint epOut;
+    private UsbInterface claimedInterface;
     private boolean isTiqiaa = false;
     private String openedDeviceName = null;
     private volatile boolean handshakeDone = false;
+    private volatile boolean handshakeInProgress = false;
+    private volatile long handshakeStartedAt = 0;
+    private volatile int handshakeGeneration = 0;
+    private volatile long lastRxAt = 0;
+    private volatile int rxCount = 0;
+    private volatile int lastDeviceState = -1;
     private int cmdIdCounter = 0;
     private int packCounter = 0;
+    // Serializa sequencias inteiras de comandos (handshake, preparacao,
+    // reset) para nao se misturarem entre capturas.
+    private final Object dongleSeqLock = new Object();
     private final ByteArrayOutputStream assembly = new ByteArrayOutputStream();
+    private int assemblyPackIdx = -1;
+    private int assemblyFragCount = 0;
+    private int assemblyNextFrag = 0;
 
     // ---------- Aprendizado ----------
     private Btn learningTarget = null;
@@ -201,6 +215,13 @@ public class MainActivity extends Activity {
     private Button learnSaveBtn = null;
     private volatile boolean learnArmed = false;
     private volatile long learnDeadline = 0;
+    private volatile long learnArmedAt = 0;
+    // Geracao do aprendizado: cada tentativa nova invalida vigias e
+    // respostas atrasadas da tentativa anterior.
+    private volatile int learnGeneration = 0;
+    private volatile boolean learnRequested = false;
+    private volatile int recoveryGeneration = -1;
+    private int shortCaptureCount = 0;
 
     // ---------- Log / diagnostico ----------
     private final StringBuilder logBuffer = new StringBuilder();
@@ -232,10 +253,19 @@ public class MainActivity extends Activity {
                             + (device != null ? device.getDeviceName() : "?"));
                     scanDevices(learningTarget != null);
                 } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                    log("Dispositivo USB desconectado.");
-                    stopReading();
-                    if (learningTarget != null) {
-                        setLearnStatus("Pecinha desconectada. Plugue a pecinha USB-C de novo.");
+                    UsbDevice device = getDeviceFromIntent(intent);
+                    String name = device != null ? device.getDeviceName() : null;
+                    log("Dispositivo USB desconectado: " + (name != null ? name : "?"));
+                    if (name == null || name.equals(openedDeviceName)
+                            || (currentDevice != null
+                            && name.equals(currentDevice.getDeviceName()))) {
+                        learnArmed = false;
+                        stopReading();
+                        currentDevice = null;
+                        if (learningTarget != null) {
+                            setLearnStatus("Pecinha desconectada. Plugue a pecinha USB-C de novo "
+                                    + "e toque em Tentar de novo.");
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -279,7 +309,7 @@ public class MainActivity extends Activity {
             log("Aviso: nao foi possivel registrar o ouvinte USB ("
                     + e.getClass().getSimpleName() + ").");
         }
-        log("IR Studio Pro 2.0 iniciado. " + emitterInfoText());
+        log("IR Studio Pro 2.1 iniciado. " + emitterInfoText());
         try { scanDevices(false); } catch (Exception e) {
             log("Aviso ao procurar USB na abertura: " + e.getClass().getSimpleName());
         }
@@ -1055,13 +1085,9 @@ public class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Aprender tecla: " + target.emoji + " " + target.name)
                 .setView(box)
-                .setNegativeButton("Fechar", (d, w) -> {
-                    learningTarget = null;
-                    learnArmed = false;
-                })
+                .setNegativeButton("Fechar", (d, w) -> cancelLearning())
                 .setOnDismissListener(d -> {
-                    learningTarget = null;
-                    learnArmed = false;
+                    cancelLearning();
                     learnStatusView = null;
                     learnTestBtn = null;
                     learnSaveBtn = null;
@@ -1069,7 +1095,28 @@ public class MainActivity extends Activity {
                 })
                 .create();
         dialog.show();
+        // Tela acesa enquanto aprende: evita o Android suspender o USB.
+        try {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().addFlags(
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Exception ignored) {}
         startLearning();
+    }
+
+    /** Cancela o aprendizado em andamento e devolve a pecinha ao idle. */
+    private void cancelLearning() {
+        boolean wasActive = learnRequested || learnArmed;
+        learnGeneration++;
+        learnRequested = false;
+        learnArmed = false;
+        learningTarget = null;
+        try {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Exception ignored) {}
+        if (wasActive) resetDongleAsync("aprendizado fechado/cancelado");
     }
 
     private void setLearnStatus(String text) {
@@ -1079,68 +1126,224 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean dongleHealthy() {
+        return connection != null && reading && isTiqiaa && handshakeDone
+                && readThread != null && readThread.isAlive();
+    }
+
     private void startLearning() {
+        shortCaptureCount = 0;
+        startLearningAttempt();
+    }
+
+    private void startLearningAttempt() {
+        final int gen = ++learnGeneration;
+        learnRequested = true;
+        learnArmed = false;
         pendingPattern = null;
+        clearAssembly();
         runOnUiThread(() -> {
             if (learnTestBtn != null) { learnTestBtn.setEnabled(false); learnTestBtn.setAlpha(0.45f); }
             if (learnSaveBtn != null) { learnSaveBtn.setEnabled(false); learnSaveBtn.setAlpha(0.45f); }
         });
-        if (connection != null && reading && isTiqiaa && handshakeDone) {
-            armLearning();
+        log("Aprender tecla: nova tentativa (geracao " + gen + ").");
+        if (dongleHealthy()) {
+            armLearning(gen);
             return;
+        }
+        if (connection != null && reading && readThread != null
+                && readThread.isAlive() && handshakeInProgress
+                && System.currentTimeMillis() - handshakeStartedAt < 8000) {
+            // Handshake em andamento: ele chama armLearning ao concluir.
+            setLearnStatus("Pecinha reconhecida! Conversando com ela...");
+            return;
+        }
+        if (connection != null || reading) {
+            // Aberta mas nao saudavel (thread morta, handshake travado etc.):
+            // fecha e reabre do zero em vez de assumir que esta tudo bem.
+            log("Aprender tecla: conexao anterior nao saudavel, reabrindo.");
+            stopReading();
         }
         setLearnStatus("Plugue a pecinha USB-C no celular.\n"
                 + "Se aparecer uma janela pedindo permissão USB, toque em permitir.");
         scanDevices(true);
-        // Se ja estava aberta mas sem handshake concluido, o fim do handshake
-        // chama armLearning() porque learningTarget != null.
+        // O fim do handshake chama armLearning(gen) se learnRequested.
     }
 
-    private void armLearning() {
-        if (!isTiqiaa || epOut == null || connection == null) {
+    /**
+     * Prepara a pecinha e arma a captura. Sequencia completa a cada
+     * tentativa, sem assumir o estado anterior: C (cancela captura
+     * anterior) -> L (idle/reset documentado) -> S (modo envio, como
+     * na inicializacao do ZaZaRemote/tiqiaa_lirc) -> R (recepcao) ->
+     * C -> O (pede captura). Cada comando espera resposta; se a
+     * pecinha nao responder, tenta reconectar uma vez.
+     */
+    private void armLearning(final int gen) {
+        if (!isTiqiaa || epOut == null || connection == null
+                || readThread == null || !readThread.isAlive()) {
             setLearnStatus("A pecinha ainda não está pronta. "
                     + "Confira se está plugada e toque em Tentar de novo.");
             return;
         }
         Thread t = new Thread(() -> {
             try {
-                log("Aprender tecla: modo recepcao (R)...");
-                sendTiqiaaCmd('R');
-                Thread.sleep(500);
-                log("Aprender tecla: cancelando captura anterior (C)...");
-                sendTiqiaaCmd('C');
-                Thread.sleep(500);
+                if (gen != learnGeneration || !learnRequested) return;
+                synchronized (dongleSeqLock) {
+                setLearnStatus("Preparando a pecinha...");
+                clearAssembly();
+                boolean responded = false;
+                responded |= sendCmdAndWait('C', gen);
+                if (gen != learnGeneration) return;
+                responded |= sendCmdAndWait('L', gen);
+                if (gen != learnGeneration) return;
+                responded |= sendCmdAndWait('S', gen);
+                if (gen != learnGeneration) return;
+                boolean rOk = sendCmdAndWait('R', gen);
+                responded |= rOk;
+                if (gen != learnGeneration) return;
+                responded |= sendCmdAndWait('C', gen);
+                if (gen != learnGeneration) return;
+                if (!responded) {
+                    log("Aprender tecla: pecinha nao respondeu a preparacao.");
+                    recoverDongle(gen, "sem resposta na preparacao");
+                    return;
+                }
+                clearAssembly();
                 log("Aprender tecla: pedindo captura (O)...");
-                sendTiqiaaCmd('O');
+                if (!sendTiqiaaCmd('O')) {
+                    recoverDongle(gen, "falha ao enviar O");
+                    return;
+                }
+                learnArmedAt = System.currentTimeMillis();
+                learnDeadline = learnArmedAt + 30000;
                 learnArmed = true;
-                learnDeadline = System.currentTimeMillis() + 30000;
+                } // fim da sequencia de preparacao
                 setLearnStatus("AGORA! 🎯\nAperte a tecla do controle original apontando "
                         + "para a pecinha, bem pertinho (5 a 10 cm), mirando na lente.\n"
                         + "Pode apertar algumas vezes.");
-                log(">>> Aperte a tecla do controle apontando para a pecinha agora!");
-                // Vigia o tempo limite.
-                while (learnArmed && System.currentTimeMillis() < learnDeadline) {
-                    Thread.sleep(500);
+                log(">>> Aperte a tecla do controle apontando para a pecinha agora! (geracao "
+                        + gen + ")");
+                // Vigia o tempo limite desta geracao.
+                while (gen == learnGeneration && learnArmed
+                        && System.currentTimeMillis() < learnDeadline) {
+                    Thread.sleep(250);
                 }
-                if (learnArmed) {
+                if (gen == learnGeneration && learnArmed) {
                     learnArmed = false;
-                    setLearnStatus("Não capturei nada ainda. 😕\n"
+                    learnRequested = false;
+                    log("Aprender tecla: tempo esgotado sem captura. Resetando a pecinha.");
+                    resetDongleAsync("tempo esgotado");
+                    setLearnStatus("Tempo esgotado, não capturei nada ainda. 😕\n"
                             + "Aproxime bem o controle da pecinha, mire na lente "
                             + "e toque em Tentar de novo.");
                 }
+            } catch (InterruptedException e) {
+                log("Aprender tecla interrompido.");
             } catch (Exception e) {
                 log("Aviso em Aprender tecla: " + e.getClass().getSimpleName());
+                if (gen == learnGeneration && learnRequested && !learnArmed) {
+                    recoverDongle(gen, "erro " + e.getClass().getSimpleName());
+                }
             }
         });
         t.setDaemon(true);
         t.start();
     }
 
-    private void onCapturedPattern(int[] pattern, int rawCount) {
+    /** Envia um comando e espera ~350 ms por qualquer resposta. */
+    private boolean sendCmdAndWait(char cmd, int gen) throws InterruptedException {
+        int before = rxCount;
+        log("Aprender tecla: enviando '" + cmd + "'...");
+        boolean sent = sendTiqiaaCmd(cmd);
+        Thread.sleep(350);
+        boolean responded = rxCount > before;
+        log("Aprender tecla: '" + cmd + "' enviado=" + sent
+                + " respondeu=" + responded
+                + " estado=" + lastDeviceState + " (geracao " + gen + ")");
+        return sent && responded;
+    }
+
+    /**
+     * Devolve a pecinha a um estado conhecido apos captura, tempo
+     * esgotado ou cancelamento: C (cancela recepcao) e L (idle),
+     * comandos documentados (L e o reset/deinit do tiqiaa_lirc).
+     */
+    private void resetDongleAsync(String reason) {
+        if (!isTiqiaa || connection == null || epOut == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                synchronized (dongleSeqLock) {
+                    log("Reset da pecinha (" + reason + "): C -> L...");
+                    sendTiqiaaCmd('C');
+                    Thread.sleep(300);
+                    sendTiqiaaCmd('L');
+                    Thread.sleep(300);
+                    clearAssembly();
+                    log("Reset da pecinha concluido (" + reason + ").");
+                }
+            } catch (Exception e) {
+                log("Aviso no reset da pecinha: " + e.getClass().getSimpleName());
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Reconecta uma vez por tentativa: fecha tudo, reabre o
+     * dispositivo, refaz o handshake e o handshake rearma o
+     * aprendizado. Se ja tentou nesta geracao, pede replugar.
+     */
+    private void recoverDongle(final int gen, String reason) {
+        if (gen != learnGeneration || !learnRequested) return;
+        if (recoveryGeneration == gen) {
+            learnArmed = false;
+            learnRequested = false;
+            log("Reconectar ja foi tentado nesta tentativa (" + reason + ").");
+            setLearnStatus("A pecinha não respondeu. 😕\n"
+                    + "Desplugue e plugue a pecinha de novo e toque em Tentar de novo.\n"
+                    + "Se continuar, copie o log em ☰ → Diagnóstico e me mande.");
+            return;
+        }
+        recoveryGeneration = gen;
         learnArmed = false;
+        log("Pecinha nao respondeu (" + reason + "). Reconectando uma vez...");
+        setLearnStatus("A pecinha não respondeu. Reconectando...");
+        Thread t = new Thread(() -> {
+            try {
+                stopReading();
+                Thread.sleep(500);
+                if (gen != learnGeneration || !learnRequested) return;
+                scanDevices(true);
+                // Se nao houver dispositivo, scanDevices avisa para plugar.
+                // Se abrir, o handshake chama armLearning(gen).
+            } catch (Exception e) {
+                log("Aviso ao reconectar: " + e.getClass().getSimpleName());
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void clearAssembly() {
+        synchronized (assembly) {
+            assembly.reset();
+            assemblyPackIdx = -1;
+            assemblyFragCount = 0;
+            assemblyNextFrag = 0;
+        }
+    }
+
+    private void onCapturedPattern(int[] pattern, int rawCount) {
+        // Invalida o vigia de tempo desta tentativa.
+        learnArmed = false;
+        learnRequested = false;
+        learnGeneration++;
+        shortCaptureCount = 0;
         pendingPattern = pattern;
         log("Codigo limpo para salvar/emitir: " + pattern.length
                 + " tempos (captura bruta tinha " + rawCount + ").");
+        resetDongleAsync("apos captura");
         runOnUiThread(() -> {
             setLearnStatus("Tecla capturada! 🎉 (" + pattern.length + " tempos)\n\n"
                     + "Toque em Testar apontando o celular para o aparelho. "
@@ -1380,7 +1583,7 @@ public class MainActivity extends Activity {
         if (devices.isEmpty()) {
             currentDevice = null;
             log("Nenhum dispositivo USB encontrado.");
-            if (learningTarget != null) {
+            if (learningTarget != null || learnRequested) {
                 setLearnStatus("Plugue a pecinha USB-C no celular.\n"
                         + "Quando ela for reconhecida, eu aviso aqui.");
             }
@@ -1389,9 +1592,6 @@ public class MainActivity extends Activity {
         log("Dispositivos USB encontrados: " + devices.size());
         UsbDevice chosen = null;
         for (UsbDevice device : devices.values()) {
-            try { describeDevice(device); } catch (Exception e) {
-                log("Aviso ao descrever dispositivo: " + e.getClass().getSimpleName());
-            }
             // Prefere a pecinha Tiqiaa, se houver mais de um dispositivo.
             if (device.getVendorId() == 0x10C4 && device.getProductId() == 0x8468) {
                 chosen = device;
@@ -1401,6 +1601,15 @@ public class MainActivity extends Activity {
         }
         currentDevice = chosen;
         if (chosen != null) {
+            if (dongleHealthy() && chosen.getDeviceName().equals(openedDeviceName)) {
+                // Ja aberto e saudavel: nao reabre nem refaz handshake.
+                log("Pecinha ja aberta e saudavel, mantendo a conexao.");
+                if (learnRequested && !learnArmed) armLearning(learnGeneration);
+                return;
+            }
+            try { describeDevice(chosen); } catch (Exception e) {
+                log("Aviso ao descrever dispositivo: " + e.getClass().getSimpleName());
+            }
             if (safeHasPermission(chosen)) {
                 log("Permissao ja concedida. Abrindo dispositivo...");
                 openAndRead(chosen);
@@ -1481,11 +1690,20 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void openAndRead(UsbDevice device) {
-        if (reading && connection != null && device != null
-                && device.getDeviceName().equals(openedDeviceName)) {
-            log("Receptor ja aberto e ouvindo.");
-            if (learningTarget != null && handshakeDone) armLearning();
-            return;
+        if (device != null && device.getDeviceName().equals(openedDeviceName)
+                && connection != null && reading && readThread != null
+                && readThread.isAlive()) {
+            if (handshakeDone) {
+                log("Receptor ja aberto e ouvindo.");
+                if (learnRequested && !learnArmed) armLearning(learnGeneration);
+                return;
+            }
+            if (handshakeInProgress
+                    && System.currentTimeMillis() - handshakeStartedAt < 8000) {
+                log("Receptor aberto, handshake em andamento.");
+                return;
+            }
+            log("Handshake anterior nao concluiu; reabrindo o receptor.");
         }
         stopReading();
         try {
@@ -1522,6 +1740,7 @@ public class MainActivity extends Activity {
         }
         epIn = chosenEp;
         epOut = chosenOut;
+        claimedInterface = chosenIface;
         isTiqiaa = device.getVendorId() == 0x10C4 && device.getProductId() == 0x8468;
         openedDeviceName = device.getDeviceName();
         handshakeDone = false;
@@ -1562,8 +1781,8 @@ public class MainActivity extends Activity {
         final UsbEndpoint ep = chosenEp;
         final UsbDeviceConnection conn = connection;
         reading = true;
-        synchronized (assembly) { assembly.reset(); }
-        if (learningTarget != null) {
+        clearAssembly();
+        if (learningTarget != null || learnRequested) {
             setLearnStatus("Pecinha reconhecida! Conversando com ela...");
         }
         log("Comecando a ler do endpoint 0x"
@@ -1572,25 +1791,65 @@ public class MainActivity extends Activity {
 
         readThread = new Thread(() -> {
             byte[] buffer = new byte[Math.max(64, ep.getMaxPacketSize())];
-            while (reading) {
+            int rapidErrors = 0;
+            String deathReason = null;
+            while (reading && connection == conn) {
                 int n;
+                long started = System.currentTimeMillis();
                 try {
                     n = conn.bulkTransfer(ep, buffer, buffer.length, 1000);
                 } catch (Exception e) {
+                    deathReason = "excecao " + e.getClass().getSimpleName();
                     log("Erro na leitura USB: " + e.getClass().getSimpleName());
                     break;
                 }
+                long elapsed = System.currentTimeMillis() - started;
                 if (n > 0) {
+                    rapidErrors = 0;
+                    lastRxAt = System.currentTimeMillis();
+                    rxCount++;
                     log("RECEBIDO " + n + " bytes: " + toHex(buffer, n)
                             + "  | ASCII: " + toAscii(buffer, n));
                     try { handleIncoming(buffer, n); } catch (Exception e) {
                         log("Aviso ao interpretar pacote: " + e.getClass().getSimpleName());
                     }
-                } else if (n < 0) {
-                    try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                } else {
+                    // n < 0 apos ~1 s e so timeout (normal, sem dados).
+                    // Erros imediatos em sequencia indicam endpoint
+                    // travado ou desconexao silenciosa.
+                    if (elapsed < 150) {
+                        rapidErrors++;
+                        if (rapidErrors == 1 || rapidErrors % 10 == 0) {
+                            log("Leitura USB retornou " + n + " em " + elapsed
+                                    + " ms (erro rapido " + rapidErrors + ").");
+                        }
+                        if (rapidErrors >= 20) {
+                            deathReason = "endpoint travado/desconectado ("
+                                    + rapidErrors + " erros rapidos)";
+                            break;
+                        }
+                        try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                    } else {
+                        rapidErrors = 0;
+                    }
                 }
             }
-            log("Leitura encerrada.");
+            log("Leitura encerrada" + (deathReason != null
+                    ? " por falha: " + deathReason : "") + ".");
+            if (deathReason != null && connection == conn) {
+                // Morte inesperada: nao deixar flags dizendo que esta
+                // tudo bem. Recupera uma vez se estava aprendendo.
+                reading = false;
+                handshakeDone = false;
+                handshakeInProgress = false;
+                learnArmed = false;
+                if (learnRequested) {
+                    recoverDongle(learnGeneration, "leitura USB morreu: " + deathReason);
+                } else if (learningTarget != null) {
+                    setLearnStatus("A conexão com a pecinha caiu. "
+                            + "Toque em Tentar de novo.");
+                }
+            }
         });
         readThread.setDaemon(true);
         readThread.start();
@@ -1607,27 +1866,54 @@ public class MainActivity extends Activity {
     // ---------- Protocolo Tiqiaa Tview ----------
 
     private void tiqiaaHandshake() {
+        final int hsGen = ++handshakeGeneration;
+        handshakeInProgress = true;
+        handshakeStartedAt = System.currentTimeMillis();
         try {
             Thread.sleep(250);
-            log("Handshake Tiqiaa: pedindo versao (V)...");
-            sendTiqiaaCmd('V');
-            Thread.sleep(700);
-            log("Handshake Tiqiaa: modo envio (S), como o ZaZaRemote faz...");
-            sendTiqiaaCmd('S');
-            Thread.sleep(700);
-            log("Handshake Tiqiaa: modo recepcao (R)...");
-            sendTiqiaaCmd('R');
-            Thread.sleep(700);
-            log("Handshake Tiqiaa: cancelando captura anterior (C)...");
-            sendTiqiaaCmd('C');
-            Thread.sleep(500);
+            // L (idle) e o reset/deinit documentado; depois a sequencia
+            // conhecida V -> S -> R -> C, conferindo respostas.
+            boolean responded = false;
+            synchronized (dongleSeqLock) {
+            String[] steps = {"L:idle/reset", "V:versao", "S:modo envio",
+                    "R:modo recepcao", "C:cancela captura anterior"};
+            for (String step : steps) {
+                if (hsGen != handshakeGeneration || connection == null) return;
+                char cmd = step.charAt(0);
+                int before = rxCount;
+                log("Handshake Tiqiaa: " + step.substring(2) + " (" + cmd + ")...");
+                boolean sent = sendTiqiaaCmd(cmd);
+                Thread.sleep(450);
+                boolean resp = rxCount > before;
+                responded |= resp;
+                log("Handshake Tiqiaa: '" + cmd + "' enviado=" + sent
+                        + " respondeu=" + resp + " estado=" + lastDeviceState);
+            }
+            } // fim da sequencia do handshake
+            if (hsGen != handshakeGeneration) return;
+            handshakeInProgress = false;
+            if (!responded) {
+                handshakeDone = false;
+                log("Handshake Tiqiaa: pecinha nao respondeu a nenhum comando.");
+                if (learnRequested) {
+                    recoverDongle(learnGeneration, "handshake sem resposta");
+                } else if (learningTarget != null) {
+                    setLearnStatus("A pecinha não respondeu. Desplugue e plugue de novo "
+                            + "e toque em Tentar de novo.");
+                }
+                return;
+            }
             handshakeDone = true;
             log("Handshake concluido. Pecinha pronta!");
-            if (learningTarget != null) {
-                armLearning();
+            if (learnRequested && !learnArmed) {
+                armLearning(learnGeneration);
             }
+        } catch (InterruptedException e) {
+            log("Handshake interrompido.");
         } catch (Exception e) {
             log("Aviso no handshake: " + e.getClass().getSimpleName());
+        } finally {
+            if (hsGen == handshakeGeneration) handshakeInProgress = false;
         }
     }
 
@@ -1675,17 +1961,40 @@ public class MainActivity extends Activity {
     private void handleIncoming(byte[] buffer, int n) {
         if (!isTiqiaa || n < 5 || buffer[0] != 1) return;
         int fragSize = (buffer[1] & 0xFF) - 3;
+        int packIdx = buffer[2] & 0xFF;
         int fragCount = buffer[3] & 0xFF;
         int fragIdx = buffer[4] & 0xFF;
         if (fragSize < 0) fragSize = 0;
         if (fragSize > n - 5) fragSize = n - 5;
         byte[] complete = null;
         synchronized (assembly) {
-            if (fragIdx <= 1) assembly.reset();
+            if (fragIdx <= 1) {
+                // Comeco de pacote novo: descarta parcial anterior.
+                assembly.reset();
+                assemblyPackIdx = packIdx;
+                assemblyFragCount = fragCount;
+                assemblyNextFrag = 1;
+            }
+            if (packIdx != assemblyPackIdx || fragCount != assemblyFragCount
+                    || fragIdx != assemblyNextFrag) {
+                log("Fragmento fora de sequencia descartado (pacote " + packIdx
+                        + ", frag " + fragIdx + "/" + fragCount
+                        + "; esperado pacote " + assemblyPackIdx
+                        + ", frag " + assemblyNextFrag + "/" + assemblyFragCount + ").");
+                assembly.reset();
+                assemblyPackIdx = -1;
+                assemblyFragCount = 0;
+                assemblyNextFrag = 0;
+                return;
+            }
             assembly.write(buffer, 5, fragSize);
+            assemblyNextFrag++;
             if (fragCount <= 1 || fragIdx >= fragCount) {
                 complete = assembly.toByteArray();
                 assembly.reset();
+                assemblyPackIdx = -1;
+                assemblyFragCount = 0;
+                assemblyNextFrag = 0;
             } else {
                 log("Fragmento " + fragIdx + "/" + fragCount + " recebido, aguardando o resto...");
             }
@@ -1720,6 +2029,15 @@ public class MainActivity extends Activity {
                 break;
             }
             case 'D': {
+                long now = System.currentTimeMillis();
+                if (!learnArmed || now < learnArmedAt
+                        || now > learnDeadline + 2000) {
+                    // Captura atrasada de tentativa anterior (ou tecla
+                    // apertada fora do aprendizado): nao confunde a atual.
+                    log("Pacote D ignorado fora do aprendizado armado (id=" + id
+                            + ", " + payloadLen + " bytes).");
+                    break;
+                }
                 log(">>> CODIGO IR CAPTURADO! (pacote D id=" + id + ", "
                         + payloadLen + " bytes de tempos)");
                 List<Integer> signed = decodeIrTimings(pkt, payloadOff, payloadLen);
@@ -1727,17 +2045,30 @@ public class MainActivity extends Activity {
                 if (cleaned.length >= 4) {
                     onCapturedPattern(cleaned, signed.size());
                 } else {
-                    log("Captura muito curta, ignorada.");
-                    if (learningTarget != null) {
-                        setLearnStatus("Capturei um sinal muito curto. "
-                                + "Aperte a tecla de novo, bem pertinho da pecinha.");
-                        armLearning();
+                    learnArmed = false;
+                    shortCaptureCount++;
+                    log("Captura muito curta, ignorada (" + shortCaptureCount + ").");
+                    if (learningTarget != null && shortCaptureCount <= 3) {
+                        setLearnStatus("Capturei um sinal muito curto. Preparando de novo...\n"
+                                + "Aperte a tecla quando eu pedir, bem pertinho da pecinha.");
+                        // Nova tentativa completa (com reset/preparacao),
+                        // sem recursao infinita: no maximo 3 seguidas.
+                        learnGeneration++;
+                        learnRequested = true;
+                        armLearning(learnGeneration);
+                    } else if (learningTarget != null) {
+                        learnRequested = false;
+                        resetDongleAsync("capturas curtas repetidas");
+                        setLearnStatus("Só capturei sinais muito curtos. 😕\n"
+                                + "Confira a mira na lente, aproxime bem o controle "
+                                + "e toque em Tentar de novo.");
                     }
                 }
                 break;
             }
             case 'S': case 'R': case 'C': case 'L': case 'O': case 'H': {
                 int state = payloadLen > 0 ? (pkt[payloadOff] & 0xFF) : -1;
+                lastDeviceState = state;
                 log("RESPOSTA '" + cmd + "' id=" + id + " estado=" + state
                         + " (3=idle, 9=envio, 19=recepcao)");
                 break;
@@ -1778,15 +2109,25 @@ public class MainActivity extends Activity {
     private synchronized void stopReading() {
         reading = false;
         handshakeDone = false;
+        handshakeInProgress = false;
+        handshakeGeneration++;
         learnArmed = false;
+        clearAssembly();
         if (readThread != null) {
             readThread.interrupt();
             readThread = null;
         }
         if (connection != null) {
+            if (claimedInterface != null) {
+                try { connection.releaseInterface(claimedInterface); }
+                catch (Exception ignored) {}
+            }
             try { connection.close(); } catch (Exception ignored) {}
             connection = null;
         }
+        claimedInterface = null;
+        epIn = null;
+        epOut = null;
         openedDeviceName = null;
     }
 
