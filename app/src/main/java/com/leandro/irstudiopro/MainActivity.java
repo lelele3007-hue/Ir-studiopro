@@ -54,7 +54,7 @@ import java.util.Locale;
 import java.util.UUID;
 
 /**
- * IR Studio Pro 2.1 - controle remoto personalizavel.
+ * IR Studio Pro 2.2 - controle remoto personalizavel.
  *
  * - Botoes livres (arrastar no modo edicao), emoji/nome/tamanho/cor por tecla.
  * - Aprende codigos com o dongle USB-C Tiqiaa Tview (VID 0x10C4/PID 0x8468),
@@ -213,6 +213,12 @@ public class MainActivity extends Activity {
     private TextView learnStatusView = null;
     private Button learnTestBtn = null;
     private Button learnSaveBtn = null;
+    private Button learnRetryBtn = null;
+    private Button learnCancelBtn = null;
+    // Janela longa de captura: tempo de sobra para mirar e apertar
+    // varias vezes, com rearmes periodicos (C -> O) sem reset completo.
+    private static final long LEARN_WINDOW_MS = 25000;
+    private static final long LEARN_REARM_MS = 2800;
     private volatile boolean learnArmed = false;
     private volatile long learnDeadline = 0;
     private volatile long learnArmedAt = 0;
@@ -244,6 +250,10 @@ public class MainActivity extends Activity {
                         log("Permissao USB concedida para: " + device.getDeviceName());
                         openAndRead(device);
                     } else {
+                        learnGeneration++;
+                        learnRequested = false;
+                        learnArmed = false;
+                        refreshLearnButtons();
                         setLearnStatus("Permissao USB negada. Toque em \"Tentar de novo\" e autorize na janela.");
                         log("Permissao USB NEGADA pelo usuario/sistema.");
                     }
@@ -259,7 +269,10 @@ public class MainActivity extends Activity {
                     if (name == null || name.equals(openedDeviceName)
                             || (currentDevice != null
                             && name.equals(currentDevice.getDeviceName()))) {
+                        learnGeneration++;
+                        learnRequested = false;
                         learnArmed = false;
+                        refreshLearnButtons();
                         stopReading();
                         currentDevice = null;
                         if (learningTarget != null) {
@@ -309,7 +322,7 @@ public class MainActivity extends Activity {
             log("Aviso: nao foi possivel registrar o ouvinte USB ("
                     + e.getClass().getSimpleName() + ").");
         }
-        log("IR Studio Pro 2.1 iniciado. " + emitterInfoText());
+        log("IR Studio Pro 2.2 iniciado. " + emitterInfoText());
         try { scanDevices(false); } catch (Exception e) {
             log("Aviso ao procurar USB na abertura: " + e.getClass().getSimpleName());
         }
@@ -1019,8 +1032,10 @@ public class MainActivity extends Activity {
                         + "e toque num botão para mudar nome, emoji, tamanho e cor.\n\n"
                         + "APRENDER UMA TECLA: no modo edição, toque no botão e depois em "
                         + "\"Aprender código com a pecinha\". Plugue a pecinha USB-C, autorize, "
-                        + "e aperte a tecla do controle original bem pertinho da lente dela "
-                        + "(5 a 10 cm). Teste e salve.\n\n"
+                        + "e espere a tela ficar verde dizendo AGORA (o celular vibra). "
+                        + "Só então aperte a tecla do controle original bem pertinho "
+                        + "da lente dela (5 a 10 cm), podendo apertar várias vezes "
+                        + "durante a contagem. Teste e salve.\n\n"
                         + "OUTROS APARELHOS: toque no nome do controle, no topo, para trocar "
                         + "ou criar controles novos (ar-condicionado, ventilador...).\n\n"
                         + "A pecinha só é necessária na hora de aprender. Para usar, "
@@ -1041,8 +1056,10 @@ public class MainActivity extends Activity {
         box.setPadding(dp(18), dp(10), dp(18), dp(10));
 
         learnStatusView = new TextView(this);
-        learnStatusView.setTextSize(17);
+        learnStatusView.setTextSize(19);
         learnStatusView.setTextColor(Color.WHITE);
+        learnStatusView.setGravity(Gravity.CENTER);
+        learnStatusView.setPadding(dp(14), dp(14), dp(14), dp(14));
         box.addView(learnStatusView);
 
         ProgressBar progress = new ProgressBar(this);
@@ -1053,9 +1070,22 @@ public class MainActivity extends Activity {
         pp.setMargins(0, dp(10), 0, dp(10));
         box.addView(progress, pp);
 
-        Button retryBtn = makeButton("🔄 Tentar de novo");
-        retryBtn.setOnClickListener(v -> startLearning());
-        box.addView(retryBtn);
+        learnRetryBtn = makeButton("🔄 Tentar de novo");
+        learnRetryBtn.setOnClickListener(v -> {
+            if (learnRequested) {
+                // Nao reinicia a tentativa a cada toque: a janela de
+                // captura continua aberta (esse era o problema na 2.1).
+                log("Toque em Tentar de novo ignorado: tentativa ja em andamento.");
+                toast("Já estou esperando a tecla... aperte quando eu disser AGORA!");
+                return;
+            }
+            startLearning();
+        });
+        box.addView(learnRetryBtn);
+
+        learnCancelBtn = makeButton("✖️ Cancelar tentativa");
+        learnCancelBtn.setOnClickListener(v -> cancelLearningAttempt());
+        box.addView(learnCancelBtn);
 
         learnTestBtn = makeButton("▶️ Testar código capturado");
         learnTestBtn.setEnabled(false);
@@ -1091,6 +1121,8 @@ public class MainActivity extends Activity {
                     learnStatusView = null;
                     learnTestBtn = null;
                     learnSaveBtn = null;
+                    learnRetryBtn = null;
+                    learnCancelBtn = null;
                     renderRemote();
                 })
                 .create();
@@ -1103,6 +1135,7 @@ public class MainActivity extends Activity {
                         WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
         } catch (Exception ignored) {}
+        setPreparingStatus();
         startLearning();
     }
 
@@ -1119,11 +1152,66 @@ public class MainActivity extends Activity {
         if (wasActive) resetDongleAsync("aprendizado fechado/cancelado");
     }
 
-    private void setLearnStatus(String text) {
+    /** Cancela a tentativa atual sem fechar a janela de aprendizado. */
+    private void cancelLearningAttempt() {
+        if (!learnRequested) return;
+        learnGeneration++;
+        learnRequested = false;
+        learnArmed = false;
+        pendingPattern = null;
+        log("Aprender tecla: tentativa cancelada pelo usuario.");
+        resetDongleAsync("tentativa cancelada");
+        setLearnStatus("Tentativa cancelada.\n"
+                + "Quando estiver pronto, toque em Tentar de novo e só aperte "
+                + "a tecla quando a tela disser AGORA.");
+        refreshLearnButtons();
+    }
+
+    /** Tentar de novo so quando nao ha tentativa; Cancelar so durante. */
+    private void refreshLearnButtons() {
         runOnUiThread(() -> {
-            if (learnStatusView != null) learnStatusView.setText(text);
+            if (learnRetryBtn != null) {
+                learnRetryBtn.setEnabled(!learnRequested);
+                learnRetryBtn.setAlpha(learnRequested ? 0.45f : 1f);
+            }
+            if (learnCancelBtn != null) {
+                learnCancelBtn.setEnabled(learnRequested);
+                learnCancelBtn.setAlpha(learnRequested ? 1f : 0.45f);
+            }
+        });
+    }
+
+    private void setLearnStatus(String text) {
+        setLearnStatusStyled(text, 0xFF37474F, 19);
+    }
+
+    private void setLearnStatusStyled(String text, int bgColor, int textSizeSp) {
+        runOnUiThread(() -> {
+            if (learnStatusView != null) {
+                learnStatusView.setText(text);
+                learnStatusView.setTextSize(textSizeSp);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(bgColor);
+                bg.setCornerRadius(dp(14));
+                learnStatusView.setBackground(bg);
+            }
             if (diagStatusView != null) diagStatusView.setText(text);
         });
+    }
+
+    private void setPreparingStatus() {
+        setLearnStatusStyled("⏳ Preparando a pecinha...\n"
+                + "Ainda NÃO aperte a tecla.\n"
+                + "Eu vibro o celular e aviso AGORA!", 0xFF6A4C00, 19);
+    }
+
+    private void setArmedStatus(long remainingMs) {
+        long secs = Math.max(0, (remainingMs + 999) / 1000);
+        setLearnStatusStyled("🎯 AGORA!\n"
+                + "Aperte a tecla do controle bem pertinho da pecinha "
+                + "(5 a 10 cm), mirando na lente.\n"
+                + "Pode apertar várias vezes.  ⏱️ " + secs + "s",
+                0xFF1B7A2E, 21);
     }
 
     private boolean dongleHealthy() {
@@ -1132,6 +1220,10 @@ public class MainActivity extends Activity {
     }
 
     private void startLearning() {
+        if (learnRequested) {
+            log("startLearning ignorado: tentativa ja em andamento.");
+            return;
+        }
         shortCaptureCount = 0;
         startLearningAttempt();
     }
@@ -1146,6 +1238,7 @@ public class MainActivity extends Activity {
             if (learnTestBtn != null) { learnTestBtn.setEnabled(false); learnTestBtn.setAlpha(0.45f); }
             if (learnSaveBtn != null) { learnSaveBtn.setEnabled(false); learnSaveBtn.setAlpha(0.45f); }
         });
+        refreshLearnButtons();
         log("Aprender tecla: nova tentativa (geracao " + gen + ").");
         if (dongleHealthy()) {
             armLearning(gen);
@@ -1155,7 +1248,7 @@ public class MainActivity extends Activity {
                 && readThread.isAlive() && handshakeInProgress
                 && System.currentTimeMillis() - handshakeStartedAt < 8000) {
             // Handshake em andamento: ele chama armLearning ao concluir.
-            setLearnStatus("Pecinha reconhecida! Conversando com ela...");
+            setPreparingStatus();
             return;
         }
         if (connection != null || reading) {
@@ -1164,8 +1257,9 @@ public class MainActivity extends Activity {
             log("Aprender tecla: conexao anterior nao saudavel, reabrindo.");
             stopReading();
         }
-        setLearnStatus("Plugue a pecinha USB-C no celular.\n"
-                + "Se aparecer uma janela pedindo permissão USB, toque em permitir.");
+        setLearnStatusStyled("🔌 Plugue a pecinha USB-C no celular.\n"
+                + "Ainda NÃO aperte a tecla. Se aparecer uma janela pedindo "
+                + "permissão USB, toque em permitir.", 0xFF6A4C00, 19);
         scanDevices(true);
         // O fim do handshake chama armLearning(gen) se learnRequested.
     }
@@ -1181,6 +1275,8 @@ public class MainActivity extends Activity {
     private void armLearning(final int gen) {
         if (!isTiqiaa || epOut == null || connection == null
                 || readThread == null || !readThread.isAlive()) {
+            learnRequested = false;
+            refreshLearnButtons();
             setLearnStatus("A pecinha ainda não está pronta. "
                     + "Confira se está plugada e toque em Tentar de novo.");
             return;
@@ -1189,7 +1285,7 @@ public class MainActivity extends Activity {
             try {
                 if (gen != learnGeneration || !learnRequested) return;
                 synchronized (dongleSeqLock) {
-                setLearnStatus("Preparando a pecinha...");
+                setPreparingStatus();
                 clearAssembly();
                 boolean responded = false;
                 responded |= sendCmdAndWait('C', gen);
@@ -1215,27 +1311,68 @@ public class MainActivity extends Activity {
                     return;
                 }
                 learnArmedAt = System.currentTimeMillis();
-                learnDeadline = learnArmedAt + 30000;
+                learnDeadline = learnArmedAt + LEARN_WINDOW_MS;
                 learnArmed = true;
                 } // fim da sequencia de preparacao
-                setLearnStatus("AGORA! 🎯\nAperte a tecla do controle original apontando "
-                        + "para a pecinha, bem pertinho (5 a 10 cm), mirando na lente.\n"
-                        + "Pode apertar algumas vezes.");
-                log(">>> Aperte a tecla do controle apontando para a pecinha agora! (geracao "
-                        + gen + ")");
-                // Vigia o tempo limite desta geracao.
-                while (gen == learnGeneration && learnArmed
+                // Sinal claro do momento certo: vibra e tela verde grande.
+                vibrateArmed();
+                setArmedStatus(LEARN_WINDOW_MS);
+                log(">>> AGORA! Aperte a tecla do controle apontando para a pecinha! "
+                        + "Janela de " + (LEARN_WINDOW_MS / 1000) + "s com rearmes "
+                        + "C->O a cada " + LEARN_REARM_MS + "ms (geracao " + gen + ").");
+                // Janela longa e continua: rearma a captura (C -> O, a
+                // cauda documentada da sequencia R->C->O) periodicamente,
+                // sem reset completo, ate capturar ou expirar. Assim,
+                // mesmo que um pedido O expire na pecinha, o proximo
+                // rearm reabre a captura sem o usuario tocar em nada.
+                long nextRearmAt = System.currentTimeMillis() + LEARN_REARM_MS;
+                long lastShownSec = -1;
+                while (gen == learnGeneration && learnArmed && learnRequested
                         && System.currentTimeMillis() < learnDeadline) {
-                    Thread.sleep(250);
+                    long now = System.currentTimeMillis();
+                    long remaining = learnDeadline - now;
+                    long secs = (remaining + 999) / 1000;
+                    if (secs != lastShownSec) {
+                        lastShownSec = secs;
+                        setArmedStatus(remaining);
+                    }
+                    if (now >= nextRearmAt && remaining > 1200) {
+                        nextRearmAt = now + LEARN_REARM_MS;
+                        boolean partial;
+                        synchronized (assembly) { partial = assembly.size() > 0; }
+                        if (!partial && gen == learnGeneration && learnArmed) {
+                            synchronized (dongleSeqLock) {
+                                if (gen == learnGeneration && learnArmed
+                                        && learnRequested) {
+                                    log("Rearmando captura (C -> O), restam "
+                                            + secs + "s (geracao " + gen + ").");
+                                    sendTiqiaaCmd('C');
+                                    Thread.sleep(150);
+                                    clearAssembly();
+                                    if (!sendTiqiaaCmd('O')) {
+                                        log("Falha ao rearmar captura (O).");
+                                        recoverDongle(gen, "falha ao rearmar O");
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Thread.sleep(200);
                 }
                 if (gen == learnGeneration && learnArmed) {
                     learnArmed = false;
                     learnRequested = false;
+                    refreshLearnButtons();
                     log("Aprender tecla: tempo esgotado sem captura. Resetando a pecinha.");
                     resetDongleAsync("tempo esgotado");
-                    setLearnStatus("Tempo esgotado, não capturei nada ainda. 😕\n"
-                            + "Aproxime bem o controle da pecinha, mire na lente "
-                            + "e toque em Tentar de novo.");
+                    setLearnStatus("Tempo esgotado, não capturei nada ainda. 😕\n\n"
+                            + "Dicas: deixe o controle a 5–10 cm da pecinha, "
+                            + "mirando direto na lente dela; aperte a tecla "
+                            + "várias vezes durante a contagem; se a pilha do "
+                            + "controle estiver fraca, troque a pilha.\n\n"
+                            + "Toque em Tentar de novo — não precisa replugar "
+                            + "a pecinha.");
                 }
             } catch (InterruptedException e) {
                 log("Aprender tecla interrompido.");
@@ -1299,6 +1436,7 @@ public class MainActivity extends Activity {
         if (recoveryGeneration == gen) {
             learnArmed = false;
             learnRequested = false;
+            refreshLearnButtons();
             log("Reconectar ja foi tentado nesta tentativa (" + reason + ").");
             setLearnStatus("A pecinha não respondeu. 😕\n"
                     + "Desplugue e plugue a pecinha de novo e toque em Tentar de novo.\n"
@@ -1341,6 +1479,7 @@ public class MainActivity extends Activity {
         learnGeneration++;
         shortCaptureCount = 0;
         pendingPattern = pattern;
+        refreshLearnButtons();
         log("Codigo limpo para salvar/emitir: " + pattern.length
                 + " tempos (captura bruta tinha " + rawCount + ").");
         resetDongleAsync("apos captura");
@@ -1565,6 +1704,21 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    /** Vibracao dupla e forte: sinal de que a captura esta armada. */
+    private void vibrateArmed() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v == null) return;
+            long[] pattern = {0, 140, 90, 140};
+            if (Build.VERSION.SDK_INT >= 26) {
+                v.vibrate(VibrationEffect.createWaveform(pattern, -1));
+            } else {
+                @SuppressWarnings("deprecation") long[] p = pattern;
+                v.vibrate(p, -1);
+            }
+        } catch (Exception ignored) {}
+    }
+
     // ---------- USB ----------
 
     private void scanDevices(boolean askPermission) {
@@ -1714,6 +1868,12 @@ public class MainActivity extends Activity {
         }
         if (connection == null) {
             log("openDevice retornou nulo (sem permissao ou dispositivo ocupado).");
+            if (learningTarget != null) {
+                learnGeneration++;
+                learnRequested = false;
+                learnArmed = false;
+                refreshLearnButtons();
+            }
             setLearnStatus("Não consegui abrir a pecinha. "
                     + "Desplugue, plugue de novo e toque em Tentar de novo.");
             return;
@@ -2045,23 +2205,23 @@ public class MainActivity extends Activity {
                 if (cleaned.length >= 4) {
                     onCapturedPattern(cleaned, signed.size());
                 } else {
-                    learnArmed = false;
                     shortCaptureCount++;
-                    log("Captura muito curta, ignorada (" + shortCaptureCount + ").");
-                    if (learningTarget != null && shortCaptureCount <= 3) {
-                        setLearnStatus("Capturei um sinal muito curto. Preparando de novo...\n"
-                                + "Aperte a tecla quando eu pedir, bem pertinho da pecinha.");
-                        // Nova tentativa completa (com reset/preparacao),
-                        // sem recursao infinita: no maximo 3 seguidas.
-                        learnGeneration++;
-                        learnRequested = true;
-                        armLearning(learnGeneration);
+                    log("Captura muito curta, ignorada (" + shortCaptureCount
+                            + "); janela continua armada.");
+                    if (learningTarget != null && shortCaptureCount <= 5
+                            && System.currentTimeMillis() < learnDeadline) {
+                        // Nao desarma nem reprepara: o proximo rearm
+                        // C->O reabre a captura dentro da mesma janela.
+                        setArmedStatus(learnDeadline - System.currentTimeMillis());
                     } else if (learningTarget != null) {
+                        learnArmed = false;
                         learnRequested = false;
+                        learnGeneration++;
+                        refreshLearnButtons();
                         resetDongleAsync("capturas curtas repetidas");
                         setLearnStatus("Só capturei sinais muito curtos. 😕\n"
                                 + "Confira a mira na lente, aproxime bem o controle "
-                                + "e toque em Tentar de novo.");
+                                + "(5 a 10 cm) e toque em Tentar de novo.");
                     }
                 }
                 break;
