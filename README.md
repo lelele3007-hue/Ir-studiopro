@@ -14,8 +14,11 @@ receptor IR USB-C e emita pelo emissor infravermelho do próprio celular.
   para mudar nome, emoji, tamanho e cor, testar a emissão ou excluir.
 - **Aprender uma tecla**: no modo edição, toque no botão e depois em
   "Aprender código com a pecinha". Plugue o receptor USB-C, autorize o
-  USB e aperte a tecla do controle original bem pertinho da lente do
-  receptor (5 a 10 cm). Teste o código capturado e salve.
+  USB e espere a tela ficar verde dizendo AGORA (o celular vibra) —
+  durante a preparação, ainda não aperte a tecla. Com a janela de
+  captura aberta (25 s, com contagem na tela), aperte a tecla do
+  controle original bem pertinho da lente do receptor (5 a 10 cm),
+  podendo apertar várias vezes. Teste o código capturado e salve.
 - **Vários controles**: toque no nome do controle no topo para trocar
   ou criar controles novos (TV, ar-condicionado, ventilador...).
 - **Backup**: menu ☰ → Exportar/Importar controles em texto JSON.
@@ -35,7 +38,9 @@ Comandos: `V`=versão, `S`=modo envio, `R`=modo recepção, `C`=cancela,
 ZaZaRemote): handshake `L → V → S → R → C`; antes de cada aprendizado
 a preparação completa é refeita (`C → L → S → R → C → O`) e, após
 captura, tempo esgotado ou cancelamento, a pecinha volta ao idle
-(`C → L`, o reset documentado). Se ela não responder, o app reconecta
+(`C → L`, o reset documentado). Durante a janela de captura o pedido
+é rearmado periodicamente (`C → O`, sem reset completo), e toques
+repetidos em "Tentar de novo" não reiniciam a tentativa. Se ela não responder, o app reconecta
 uma vez automaticamente antes de pedir para replugar.
 Tempos IR: bit alto = pulso, 7 bits baixos = ticks de 16 µs.
 
