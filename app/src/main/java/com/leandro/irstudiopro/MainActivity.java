@@ -29,7 +29,10 @@ import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
@@ -42,6 +45,16 @@ public class MainActivity extends Activity {
     private UsbDeviceConnection connection;
     private Thread readThread;
     private volatile boolean reading = false;
+    // Protocolo Tiqiaa Tview (VID 0x10C4 / PID 0x8468), documentado por XenRE
+    // (Habr 2020) e pelo driver LIRC tiqiaa_lirc: pacotes "ST" cmdId cmd "EN"
+    // fragmentados em blocos de ate 56 bytes com cabecalho de 5 bytes.
+    private UsbEndpoint epIn;
+    private UsbEndpoint epOut;
+    private boolean isTiqiaa = false;
+    private String openedDeviceName = null;
+    private int cmdIdCounter = 0;
+    private int packCounter = 0;
+    private final ByteArrayOutputStream assembly = new ByteArrayOutputStream();
 
     private TextView statusView;
     private TextView infoView;
@@ -120,7 +133,7 @@ public class MainActivity extends Activity {
         }
 
         showIrEmitterInfo();
-        log("IR Studio Pro - versao de teste 1.1 (diagnostico do receptor USB)");
+        log("IR Studio Pro - versao de teste 1.2 (protocolo Tiqiaa Tview: handshake + aprender tecla)");
         try {
             scanDevices(false);
         } catch (Exception e) {
@@ -177,6 +190,14 @@ public class MainActivity extends Activity {
         row1.addView(scanBtn, weightParams());
         row1.addView(permBtn, weightParams());
         root.addView(row1);
+
+        Button learnBtn = makeButton("\uD83D\uDD34 Aprender tecla");
+        learnBtn.setTextSize(20);
+        learnBtn.setOnClickListener(v -> learnKey());
+        LinearLayout.LayoutParams learnParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        learnParams.setMargins(dp(4), dp(8), dp(4), dp(8));
+        root.addView(learnBtn, learnParams);
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
@@ -442,6 +463,11 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void openAndRead(UsbDevice device) {
+        if (reading && connection != null && device != null
+                && device.getDeviceName().equals(openedDeviceName)) {
+            log("Receptor ja aberto e ouvindo. Toque em \"Aprender tecla\".");
+            return;
+        }
         stopReading();
         try {
             connection = usbManager == null ? null : usbManager.openDevice(device);
@@ -456,21 +482,33 @@ public class MainActivity extends Activity {
         }
         log("Dispositivo aberto com sucesso.");
 
-        // Procura o primeiro endpoint IN (bulk ou interrupt) em qualquer interface.
+        // Procura endpoints IN e OUT (bulk ou interrupt) em qualquer interface.
         UsbInterface chosenIface = null;
         UsbEndpoint chosenEp = null;
-        for (int i = 0; i < device.getInterfaceCount() && chosenEp == null; i++) {
+        UsbEndpoint chosenOut = null;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface iface = device.getInterface(i);
             for (int e = 0; e < iface.getEndpointCount(); e++) {
                 UsbEndpoint ep = iface.getEndpoint(e);
-                if (ep.getDirection() == UsbConstants.USB_DIR_IN
-                        && (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK
-                        || ep.getType() == UsbConstants.USB_ENDPOINT_XFER_INT)) {
+                if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK
+                        && ep.getType() != UsbConstants.USB_ENDPOINT_XFER_INT) continue;
+                if (ep.getDirection() == UsbConstants.USB_DIR_IN && chosenEp == null) {
                     chosenIface = iface;
                     chosenEp = ep;
-                    break;
+                } else if (ep.getDirection() == UsbConstants.USB_DIR_OUT && chosenOut == null) {
+                    chosenOut = ep;
+                    if (chosenIface == null) chosenIface = iface;
                 }
             }
+        }
+        epIn = chosenEp;
+        epOut = chosenOut;
+        isTiqiaa = device.getVendorId() == 0x10C4 && device.getProductId() == 0x8468;
+        openedDeviceName = device.getDeviceName();
+        if (isTiqiaa) {
+            log("Pecinha Tiqiaa Tview reconhecida (VID 0x10C4 / PID 0x8468). "
+                    + "Endpoint OUT: " + (epOut == null ? "NAO encontrado"
+                    : "0x" + Integer.toHexString(epOut.getAddress()).toUpperCase(Locale.US)));
         }
 
         if (chosenEp == null) {
@@ -506,10 +544,15 @@ public class MainActivity extends Activity {
         final UsbEndpoint ep = chosenEp;
         final UsbDeviceConnection conn = connection;
         reading = true;
-        setStatus("Ouvindo o receptor... Aponte o controle da TV para a pecinha e aperte uma tecla!");
+        synchronized (assembly) { assembly.reset(); }
+        if (isTiqiaa) {
+            setStatus("Pecinha reconhecida! Fazendo o handshake com ela...");
+        } else {
+            setStatus("Ouvindo o receptor... Aponte o controle da TV para a pecinha e aperte uma tecla!");
+        }
         log("Comecando a ler do endpoint 0x"
                 + Integer.toHexString(ep.getAddress()).toUpperCase(Locale.US)
-                + " (" + endpointTypeName(ep.getType()) + "). Aperte uma tecla do controle!");
+                + " (" + endpointTypeName(ep.getType()) + ").");
 
         readThread = new Thread(() -> {
             byte[] buffer = new byte[Math.max(64, ep.getMaxPacketSize())];
@@ -524,6 +567,9 @@ public class MainActivity extends Activity {
                 if (n > 0) {
                     log("RECEBIDO " + n + " bytes: " + toHex(buffer, n)
                             + "  | ASCII: " + toAscii(buffer, n));
+                    try { handleIncoming(buffer, n); } catch (Exception e) {
+                        log("Aviso ao interpretar pacote: " + e.getClass().getSimpleName());
+                    }
                 } else if (n < 0) {
                     // Timeout normal quando nada chega; continua ouvindo.
                     try {
@@ -536,6 +582,218 @@ public class MainActivity extends Activity {
         });
         readThread.setDaemon(true);
         readThread.start();
+
+        if (isTiqiaa && epOut != null) {
+            Thread hs = new Thread(this::tiqiaaHandshake);
+            hs.setDaemon(true);
+            hs.start();
+        }
+    }
+
+    // ---------- Protocolo Tiqiaa Tview ----------
+    // Fontes: XenRE (Habr 2020, traducao em deadboy18/Tiqiaa-USB-IR-Windows),
+    // cclairmont/tiqiaa_lirc e deadboy18 (driver Python). Comandos:
+    // V=versao, L=idle, S=modo envio, R=modo recepcao, C=cancela recepcao,
+    // O=pede captura/saida, D=dados IR, H=desconhecido.
+    // Sequencia do ZaZaRemote para receber: V, S, R, C, O -> chegam pacotes D.
+    // Tempos IR: bit alto = emissor ligado, 7 bits baixos = ticks de 16 us.
+
+    private void tiqiaaHandshake() {
+        try {
+            Thread.sleep(250);
+            log("Handshake Tiqiaa: pedindo versao (V)...");
+            sendTiqiaaCmd('V');
+            Thread.sleep(700);
+            log("Handshake Tiqiaa: modo envio (S), como o ZaZaRemote faz...");
+            sendTiqiaaCmd('S');
+            Thread.sleep(700);
+            log("Handshake Tiqiaa: modo recepcao (R)...");
+            sendTiqiaaCmd('R');
+            Thread.sleep(700);
+            log("Handshake Tiqiaa: cancelando captura anterior (C)...");
+            sendTiqiaaCmd('C');
+            Thread.sleep(500);
+            setStatus("Pecinha pronta! Toque em \"Aprender tecla\" e aperte a tecla do controle apontando para a pecinha.");
+            log("Handshake concluido. Toque em \"Aprender tecla\".");
+        } catch (Exception e) {
+            log("Aviso no handshake: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void learnKey() {
+        if (connection == null || !reading) {
+            setStatus("Plugue a pecinha USB-C e autorize o USB primeiro.");
+            log("Aprender tecla: receptor nao aberto. Plugue a pecinha e toque em Procurar.");
+            scanDevices(true);
+            return;
+        }
+        if (!isTiqiaa || epOut == null) {
+            setStatus("Ouvindo... Aperte a tecla do controle apontando para a pecinha agora!");
+            log("Aprender tecla (modo passivo, dispositivo nao-Tiqiaa). Aperte a tecla agora!");
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                log("Aprender tecla: modo recepcao (R)...");
+                sendTiqiaaCmd('R');
+                Thread.sleep(500);
+                log("Aprender tecla: cancelando captura anterior (C)...");
+                sendTiqiaaCmd('C');
+                Thread.sleep(500);
+                log("Aprender tecla: pedindo captura (O)...");
+                sendTiqiaaCmd('O');
+                setStatus("AGORA! Aperte a tecla do controle apontando para a pecinha, bem pertinho (5 a 10 cm)!");
+                log(">>> Aperte a tecla do controle apontando para a pecinha agora! "
+                        + "Bem pertinho, mirando na lente. Pode apertar algumas vezes.");
+            } catch (Exception e) {
+                log("Aviso em Aprender tecla: " + e.getClass().getSimpleName());
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private synchronized boolean sendTiqiaaCmd(char cmd) {
+        byte[] data = new byte[]{'S', 'T', 0, (byte) cmd, 'E', 'N'};
+        cmdIdCounter = (cmdIdCounter % 0x7F) + 1;
+        data[2] = (byte) cmdIdCounter;
+        return sendTiqiaaPacket(data, "comando '" + cmd + "' id=" + cmdIdCounter);
+    }
+
+    private synchronized boolean sendTiqiaaPacket(byte[] data, String label) {
+        if (connection == null || epOut == null) {
+            log("Nao foi possivel enviar " + label + ": sem conexao/endpoint OUT.");
+            return false;
+        }
+        int fragCount = (data.length + 55) / 56;
+        packCounter = (packCounter % 15) + 1;
+        for (int i = 0; i < fragCount; i++) {
+            int off = i * 56;
+            int fragSize = Math.min(56, data.length - off);
+            byte[] frame = new byte[5 + fragSize];
+            frame[0] = 2;                       // report id de saida
+            frame[1] = (byte) (fragSize + 3);   // tamanho do fragmento + 3
+            frame[2] = (byte) packCounter;      // contador de pacote 1..15
+            frame[3] = (byte) fragCount;        // total de fragmentos
+            frame[4] = (byte) (i + 1);          // numero do fragmento
+            System.arraycopy(data, off, frame, 5, fragSize);
+            int sent;
+            try {
+                sent = connection.bulkTransfer(epOut, frame, frame.length, 1000);
+            } catch (Exception e) {
+                log("Erro ao enviar " + label + ": " + e.getClass().getSimpleName());
+                return false;
+            }
+            log("ENVIADO " + label + " frag " + (i + 1) + "/" + fragCount
+                    + " (" + sent + " bytes): " + toHex(frame, frame.length));
+            if (sent < 0) {
+                log("Envio de " + label + " retornou erro (" + sent + ").");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void handleIncoming(byte[] buffer, int n) {
+        if (!isTiqiaa || n < 5 || buffer[0] != 1) return;
+        int fragSize = (buffer[1] & 0xFF) - 3;
+        int fragCount = buffer[3] & 0xFF;
+        int fragIdx = buffer[4] & 0xFF;
+        if (fragSize < 0) fragSize = 0;
+        if (fragSize > n - 5) fragSize = n - 5;
+        byte[] complete = null;
+        synchronized (assembly) {
+            if (fragIdx <= 1) assembly.reset();
+            assembly.write(buffer, 5, fragSize);
+            if (fragCount <= 1 || fragIdx >= fragCount) {
+                complete = assembly.toByteArray();
+                assembly.reset();
+            } else {
+                log("Fragmento " + fragIdx + "/" + fragCount + " recebido, aguardando o resto...");
+            }
+        }
+        if (complete != null) interpretTiqiaaPacket(complete);
+    }
+
+    private void interpretTiqiaaPacket(byte[] pkt) {
+        int st = -1, en = -1;
+        for (int i = 0; i + 1 < pkt.length; i++) {
+            if (pkt[i] == 'S' && pkt[i + 1] == 'T') { st = i; break; }
+        }
+        for (int i = pkt.length - 2; i >= 0; i--) {
+            if (pkt[i] == 'E' && pkt[i + 1] == 'N') { en = i; break; }
+        }
+        if (st < 0 || en < st + 4) {
+            log("Pacote montado sem ST/EN (" + pkt.length + " bytes): " + toHex(pkt, pkt.length));
+            return;
+        }
+        int id = pkt[st + 2] & 0xFF;
+        char cmd = (char) (pkt[st + 3] & 0xFF);
+        int payloadOff = st + 4;
+        int payloadLen = en - payloadOff;
+        switch (cmd) {
+            case 'V': {
+                StringBuilder sb = new StringBuilder();
+                for (int i = payloadOff; i < en; i++) {
+                    char c = (char) (pkt[i] & 0xFF);
+                    sb.append(c >= 32 && c < 127 ? c : '.');
+                }
+                log("RESPOSTA versao (V) id=" + id + ": " + sb);
+                break;
+            }
+            case 'D':
+                log(">>> CODIGO IR CAPTURADO! (pacote D id=" + id + ", "
+                        + payloadLen + " bytes de tempos)");
+                decodeIrTimings(pkt, payloadOff, payloadLen);
+                setStatus("Tecla capturada! Veja os tempos no log. Toque em Aprender tecla para capturar outra.");
+                break;
+            case 'S': case 'R': case 'C': case 'L': case 'O': case 'H': {
+                int state = payloadLen > 0 ? (pkt[payloadOff] & 0xFF) : -1;
+                log("RESPOSTA '" + cmd + "' id=" + id + " estado=" + state
+                        + " (3=idle, 9=envio, 19=recepcao)");
+                break;
+            }
+            default:
+                log("RESPOSTA desconhecida '" + cmd + "' id=" + id
+                        + " payload=" + payloadLen + " bytes");
+        }
+    }
+
+    private void decodeIrTimings(byte[] pkt, int off, int len) {
+        List<Integer> durations = new ArrayList<>();
+        List<Boolean> pulses = new ArrayList<>();
+        for (int i = off; i < off + len; i++) {
+            int b = pkt[i] & 0xFF;
+            boolean pulse = (b & 0x80) != 0;
+            int us = (b & 0x7F) * 16;
+            if (us == 0) continue;
+            int last = durations.size() - 1;
+            if (last >= 0 && pulses.get(last) == pulse) {
+                durations.set(last, durations.get(last) + us);
+            } else {
+                durations.add(us);
+                pulses.add(pulse);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("Tempos do sinal (microssegundos, + = pulso, - = pausa):\n");
+        for (int i = 0; i < durations.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(pulses.get(i) ? "+" : "-").append(durations.get(i));
+        }
+        log(sb.toString());
+        log("Total: " + durations.size() + " tempos.");
+        // Tentativa de leitura NEC: cabecalho ~9000/4500 + 32 bits.
+        if (durations.size() >= 66
+                && durations.get(0) > 7000 && durations.get(0) < 11000
+                && durations.get(1) > 3000 && durations.get(1) < 6000) {
+            StringBuilder bits = new StringBuilder();
+            for (int i = 0; i < 32; i++) {
+                int space = durations.get(3 + i * 2);
+                bits.append(space > 1000 ? '1' : '0');
+            }
+            log("Parece protocolo NEC. Bits (ordem de chegada): " + bits);
+        }
     }
 
     private synchronized void stopReading() {
@@ -551,6 +809,7 @@ public class MainActivity extends Activity {
             }
             connection = null;
         }
+        openedDeviceName = null;
     }
 
     // ---------- Utilidades ----------
